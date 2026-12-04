@@ -7,7 +7,7 @@ import Papa from "papaparse";
 import { z } from "zod";
 import { db } from "@/lib/db";
 import { requireRole } from "@/lib/auth/session";
-import { normalizeEmail } from "@/lib/utils";
+import { parseEmailList } from "@/lib/email-list";
 import { detectColumns, extractContact, isHeaderless, type ExtractedContact } from "@/lib/csv-columns";
 
 import { CONTACT_LIST_COLORS as LIST_COLORS } from "./_constants";
@@ -71,44 +71,109 @@ export async function deleteList(id: string) {
   redirect("/marketing/contacts/lists");
 }
 
+export type AddMembersResult = {
+  added: number;
+  alreadyInList: number;
+  /** Valid emails with no contact yet — the UI asks for their details. */
+  missing: string[];
+  invalid: string[];
+};
+
 /**
- * Bulk add existing contacts to a list by email address. Emails not matching
- * a contact are ignored; duplicates are skipped by the composite PK.
+ * Bulk add contacts to a list by email address. Existing contacts are added
+ * straight away; emails with no contact come back in `missing` so the user
+ * can fill in their name and create them with `createAndAddMembers`.
  */
-export async function addMembersByEmail(listId: string, rawEmails: string) {
+export async function addMembersByEmail(listId: string, rawEmails: string): Promise<AddMembersResult> {
   const user = await requirePermission("contacts.manage");
-  const emails = Array.from(
-    new Set(
-      rawEmails
-        .split(/[\s,;\n]+/)
-        .map((e) => e.trim())
-        .filter(Boolean)
-        .map(normalizeEmail),
-    ),
-  );
-  if (emails.length === 0) return { added: 0, notFound: 0 };
+  const { valid: emails, invalid } = parseEmailList(rawEmails);
+  if (emails.length === 0) return { added: 0, alreadyInList: 0, missing: [], invalid };
   const contacts = await db.marketingContact.findMany({
     where: { email: { in: emails } },
     select: { id: true, email: true },
   });
-  const notFound = emails.length - contacts.length;
+  const found = new Set(contacts.map((c) => c.email));
+  const missing = emails.filter((e) => !found.has(e));
+  let added = 0;
   if (contacts.length > 0) {
-    await db.contactListMember.createMany({
+    const res = await db.contactListMember.createMany({
       data: contacts.map((c) => ({ contactId: c.id, listId })),
       skipDuplicates: true,
     });
+    added = res.count;
   }
   await db.auditLog.create({
     data: {
       userId: user.id,
       action: "list.add_members",
       resource: `list:${listId}`,
-      metadata: { attempted: emails.length, added: contacts.length, notFound },
+      metadata: { attempted: emails.length, added, missing: missing.length, invalid: invalid.length },
       result: "success",
     },
   });
   revalidatePath(`/marketing/contacts/lists/${listId}`);
-  return { added: contacts.length, notFound };
+  return { added, alreadyInList: contacts.length - added, missing, invalid };
+}
+
+const newMemberSchema = z.object({
+  email: z.string().trim().toLowerCase().email(),
+  firstName: z.string().trim().min(1, "First name is required").max(120),
+  lastName: z.string().trim().max(120).optional(),
+});
+
+export type NewMemberInput = z.input<typeof newMemberSchema>;
+
+/**
+ * Create contacts the user filled in by hand (source MANUAL) and add them to
+ * the list. If one was created in the meantime, its name is filled in only
+ * where it was blank.
+ */
+export async function createAndAddMembers(
+  listId: string,
+  people: NewMemberInput[],
+): Promise<{ ok: true; created: number; added: number } | { ok: false; error: string }> {
+  const user = await requirePermission("contacts.manage");
+  const parsed = z.array(newMemberSchema).min(1).max(500).safeParse(people);
+  if (!parsed.success) return { ok: false, error: parsed.error.issues[0]?.message ?? "Check the details." };
+  const list = await db.contactList.findUnique({ where: { id: listId }, select: { id: true } });
+  if (!list) return { ok: false, error: "List not found." };
+
+  const rows = parsed.data.map((p) => ({ ...p, lastName: p.lastName || undefined }));
+  const created = await db.marketingContact.createMany({
+    data: rows.map((p) => ({ ...p, source: ContactSource.MANUAL })),
+    skipDuplicates: true,
+  });
+  const contacts = await db.marketingContact.findMany({
+    where: { email: { in: rows.map((p) => p.email) } },
+    select: { id: true, email: true, firstName: true, lastName: true },
+  });
+  const byEmail = new Map(rows.map((p) => [p.email, p]));
+  for (const c of contacts) {
+    const p = byEmail.get(c.email)!;
+    if ((!c.firstName && p.firstName) || (!c.lastName && p.lastName)) {
+      await db.marketingContact.update({
+        where: { id: c.id },
+        data: { firstName: c.firstName || p.firstName, lastName: c.lastName || p.lastName },
+      });
+    }
+  }
+  const added = await db.contactListMember.createMany({
+    data: contacts.map((c) => ({ contactId: c.id, listId })),
+    skipDuplicates: true,
+  });
+  await db.auditLog.create({
+    data: {
+      userId: user.id,
+      action: "list.create_members",
+      resource: `list:${listId}`,
+      metadata: { created: created.count, added: added.count },
+      result: "success",
+    },
+  });
+  revalidatePath(`/marketing/contacts/lists/${listId}`);
+  revalidatePath("/marketing/contacts/lists");
+  revalidatePath("/marketing/contacts");
+  return { ok: true, created: created.count, added: added.count };
 }
 
 export type ListImportResult =
