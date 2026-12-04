@@ -1,5 +1,6 @@
 import { CampaignStatus, EmailCategory, EmailJobStatus, EmailType, Prisma } from "@prisma/client";
 import { db } from "@/lib/db";
+import { stripPlainTextMarker } from "@/lib/plain-text-email";
 import { logger } from "@/lib/logger";
 import { ruleTreeSchema } from "@/server/segments/schema";
 import { compileWhere } from "@/server/segments/compile";
@@ -39,7 +40,7 @@ export function renderCampaignHtml(
   variables: ContactVars,
   ctx: { email: string; campaignId: string; slug: string; brand: { key: string; name: string } },
 ): string {
-  let html = renderTemplate(templateHtml, variables, { sanitize: true });
+  let html = renderTemplate(stripPlainTextMarker(templateHtml), variables, { sanitize: true });
   html = addUtmToHtml(html, { source: "email", medium: "campaign", campaign: ctx.slug });
   const unsubUrl = unsubscribeUrl({
     email: ctx.email,

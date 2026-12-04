@@ -1,4 +1,5 @@
 import Link from "next/link";
+import { plainTextSource } from "@/lib/plain-text-email";
 import { notFound, redirect } from "next/navigation";
 import {
   ArrowLeft,
@@ -560,6 +561,10 @@ async function DesignSection({
   const summary = campaign.template ? (
     <span>
       Template · <b className="font-semibold">{campaign.template.name}</b> ({campaign.template.category})
+    </span>
+  ) : plainTextSource(campaign.customHtml) !== null ? (
+    <span>
+      <b className="font-semibold">Plain text</b> email for this campaign
     </span>
   ) : campaign.customHtml ? (
     <span>

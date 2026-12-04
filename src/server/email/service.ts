@@ -1,4 +1,5 @@
 import { Prisma, EmailCategory, EmailJobStatus, EmailType } from "@prisma/client";
+import { htmlToPlainText, plainTextSource } from "@/lib/plain-text-email";
 import { db } from "@/lib/db";
 import { logger } from "@/lib/logger";
 import { normalizeEmail } from "@/lib/utils";
@@ -359,6 +360,7 @@ export const EmailService = {
     }
     try {
       let html = job.renderedHtml;
+      let text = job.renderedText ?? undefined;
       if (html === null && job.campaignId) {
         // Campaign bodies are rendered here from the per-campaign snapshot
         // (see launcher) instead of being stored per job.
@@ -374,6 +376,8 @@ export const EmailService = {
           slug: camp.slug,
           brand,
         });
+        // Plain-text campaigns also get a text/plain part.
+        if (text === undefined && plainTextSource(templateHtml) !== null) text = htmlToPlainText(html);
       }
       const attachments = await loadJobAttachments(job.attachmentIds);
       const result = await provider.send({
@@ -385,7 +389,7 @@ export const EmailService = {
         replyTo: job.replyTo ?? undefined,
         subject: job.subject,
         html: html ?? "",
-        text: job.renderedText ?? undefined,
+        text,
         configurationSet: env.SES_CONFIGURATION_SET,
         headers: Object.keys(headers).length > 0 ? headers : undefined,
         attachments,
