@@ -5,6 +5,7 @@ import { redirect } from "next/navigation";
 import { z } from "zod";
 import { CampaignStatus, EmailJobStatus, Prisma, Role } from "@prisma/client";
 import { db } from "@/lib/db";
+import { htmlToPlainText, plainTextSource, plainTextToEmailHtml, stripPlainTextMarker } from "@/lib/plain-text-email";
 import { requireRole } from "@/lib/auth/session";
 import { computeAudience } from "@/server/segments/compile";
 import { ruleTreeSchema } from "@/server/segments/schema";
@@ -229,7 +230,13 @@ export async function updateCampaignDesign(formData: FormData) {
   if (campaign.status !== CampaignStatus.DRAFT) throw new Error("Only draft campaigns can change design");
 
   let action = "campaign.update_template";
-  if (mode === "html") {
+  if (mode === "text") {
+    const text = String(formData.get("text") ?? "");
+    if (!text.trim()) throw new Error("Write your message first");
+    if (text.length > 100_000) throw new Error("The message is too long (max 100,000 characters)");
+    await db.campaign.update({ where: { id }, data: { customHtml: plainTextToEmailHtml(text), templateId: null } });
+    action = "campaign.update_design";
+  } else if (mode === "html") {
     const html = String(formData.get("html") ?? "");
     if (!html.trim()) throw new Error("Paste some HTML first");
     if (html.length > 2_000_000) throw new Error("HTML is too large (max ~2 MB)");
@@ -293,11 +300,12 @@ export async function sendCampaignTest(campaignId: string, to: string) {
   );
   try {
     const subject = renderTemplate(campaign.subject, sample);
-    const html = renderTemplate(designHtml, sample, { sanitize: true });
+    const html = renderTemplate(stripPlainTextMarker(designHtml), sample, { sanitize: true });
     const res = await EmailService.sendTest({
       to,
       subject,
       html,
+      text: plainTextSource(designHtml) !== null ? htmlToPlainText(html) : undefined,
       fromEmail: campaign.fromEmail,
       fromName: campaign.fromName,
       replyTo: campaign.replyTo ?? undefined,

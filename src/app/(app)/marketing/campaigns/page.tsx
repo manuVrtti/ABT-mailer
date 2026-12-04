@@ -1,4 +1,5 @@
 import Link from "next/link";
+import { plainTextSource } from "@/lib/plain-text-email";
 import { Megaphone, ArrowRight, Search, X } from "lucide-react";
 import { db } from "@/lib/db";
 import { CampaignStatus, Prisma } from "@prisma/client";
@@ -192,7 +193,7 @@ export default async function CampaignsPage({
                           <div className="min-w-0">
                             <div className="truncate text-sm font-medium">{c.name}</div>
                             <div className="mt-0.5 truncate text-[11px] text-muted-foreground">
-                              {c.template?.name ?? (c.customHtml ? "custom HTML" : "no template")} · {c.list
+                              {c.template?.name ?? (c.customHtml ? (plainTextSource(c.customHtml) !== null ? "plain text" : "custom HTML") : "no template")} · {c.list
                                 ? `${c.list.name}${c.listIds.length > 1 ? ` +${c.listIds.length - 1} more` : ""}`
                                 : c.segment?.name ?? "no audience"}
                             </div>

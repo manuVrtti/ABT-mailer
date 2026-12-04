@@ -1,8 +1,9 @@
 "use client";
 
 import { useDeferredValue, useRef, useState } from "react";
-import { Code2, LayoutTemplate, Monitor, Search, Smartphone, Upload } from "lucide-react";
+import { Code2, LayoutTemplate, Monitor, Search, Smartphone, Type, Upload } from "lucide-react";
 import { Button } from "@/components/ui";
+import { plainTextSource, plainTextToEmailHtml, stripPlainTextMarker } from "@/lib/plain-text-email";
 import { MARKETING_TEMPLATE_CATEGORIES } from "../../../templates/categories";
 
 type TemplateOption = {
@@ -14,13 +15,14 @@ type TemplateOption = {
   html: string;
 };
 
-type Tab = "templates" | "html";
+type Tab = "templates" | "html" | "text";
 type Device = "desktop" | "mobile";
 
 /**
- * Design section: choose a library template (with live preview), or paste HTML
+ * Design section: choose a library template (with live preview), paste HTML
  * for this campaign with a side-by-side preview and an optional
- * "Save as template". Posts to updateCampaignDesign via the parent <form>.
+ * "Save as template", or write a plain-text email. Posts to
+ * updateCampaignDesign via the parent <form>.
  */
 export function DesignStudio({
   campaignId,
@@ -33,10 +35,15 @@ export function DesignStudio({
   selectedTemplateId: string | null;
   initialHtml: string | null;
 }) {
-  const [tab, setTab] = useState<Tab>(initialHtml || templates.length === 0 ? "html" : "templates");
+  const initialText = plainTextSource(initialHtml);
+  const [tab, setTab] = useState<Tab>(
+    initialText !== null ? "text" : initialHtml || templates.length === 0 ? "html" : "templates",
+  );
   const [query, setQuery] = useState("");
   const [picked, setPicked] = useState<string | null>(selectedTemplateId ?? templates[0]?.id ?? null);
-  const [html, setHtml] = useState(initialHtml ?? "");
+  const [html, setHtml] = useState(initialText === null ? (initialHtml ?? "") : "");
+  const [text, setText] = useState(initialText ?? "");
+  const deferredText = useDeferredValue(text);
   const [saveAsTemplate, setSaveAsTemplate] = useState(false);
   const [device, setDevice] = useState<Device>("desktop");
   const fileRef = useRef<HTMLInputElement>(null);
@@ -58,7 +65,7 @@ export function DesignStudio({
     setHtml(await file.text());
   }
 
-  const canSave = tab === "templates" ? Boolean(picked) : html.trim().length > 0;
+  const canSave = tab === "templates" ? Boolean(picked) : tab === "html" ? html.trim().length > 0 : text.trim().length > 0;
 
   return (
     <div className="space-y-4">
@@ -66,6 +73,7 @@ export function DesignStudio({
       <input type="hidden" name="mode" value={tab} />
       {tab === "templates" && picked && <input type="hidden" name="templateId" value={picked} />}
       {tab === "html" && <input type="hidden" name="html" value={html} />}
+      {tab === "text" && <input type="hidden" name="text" value={text} />}
 
       {/* Tabs */}
       <div className="inline-flex rounded-xl border border-border/60 bg-slate-50 p-1 dark:bg-slate-800/50">
@@ -74,6 +82,9 @@ export function DesignStudio({
         </TabButton>
         <TabButton active={tab === "html"} onClick={() => setTab("html")} icon={<Code2 className="h-4 w-4" />}>
           Paste HTML
+        </TabButton>
+        <TabButton active={tab === "text"} onClick={() => setTab("text")} icon={<Type className="h-4 w-4" />}>
+          Plain text
         </TabButton>
       </div>
 
@@ -153,6 +164,32 @@ export function DesignStudio({
             device={device}
             onDevice={setDevice}
             empty="Select a template to preview it."
+          />
+        </div>
+      ) : tab === "text" ? (
+        <div className="grid grid-cols-1 gap-4 lg:grid-cols-2">
+          <div className="flex flex-col">
+            <div className="mb-2 text-xs font-semibold text-muted-foreground">Message</div>
+            <textarea
+              value={text}
+              onChange={(e) => setText(e.target.value)}
+              placeholder={"Hi {{first_name}},\n\nWrite your email here, like a normal message.\n\nThanks,\nTeam ABTalks"}
+              aria-label="Email text"
+              maxLength={100_000}
+              className="h-[560px] w-full resize-y rounded-xl border border-border/60 bg-card p-3 text-sm leading-relaxed outline-none focus:border-emerald-400 focus:ring-2 focus:ring-emerald-200 dark:bg-slate-900"
+            />
+            <div className="mt-1 text-[11px] text-muted-foreground">
+              Sent as a simple email with no design. Leave a blank line between paragraphs; links become clickable.
+              Personalise with <code>{"{{first_name}}"}</code>. An unsubscribe footer is added automatically.
+            </div>
+          </div>
+
+          <PreviewPane
+            title="Preview"
+            html={deferredText.trim() ? stripPlainTextMarker(plainTextToEmailHtml(deferredText)) : ""}
+            device={device}
+            onDevice={setDevice}
+            empty="Type your message on the left to see the email here."
           />
         </div>
       ) : (
@@ -325,6 +362,8 @@ function PreviewPane({
             srcDoc={html}
             // No scripts, no same-origin: the preview can't touch the app.
             sandbox=""
+            // Emails render on white in inboxes; the app's dark theme remaps bg-white.
+            style={{ backgroundColor: "#fff", colorScheme: "light" }}
             className={`h-full bg-white transition-all ${device === "mobile" ? "my-3 h-[calc(100%-1.5rem)] w-[375px] rounded-2xl border-4 border-slate-800 shadow-lg" : "w-full"}`}
           />
         ) : (
