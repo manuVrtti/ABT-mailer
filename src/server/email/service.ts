@@ -1,10 +1,10 @@
 import { Prisma, EmailCategory, EmailJobStatus, EmailType } from "@prisma/client";
-import { htmlToPlainText, plainTextSource } from "@/lib/plain-text-email";
+import { htmlToPlainText } from "@/lib/plain-text-email";
 import { db } from "@/lib/db";
 import { logger } from "@/lib/logger";
 import { normalizeEmail } from "@/lib/utils";
 import { getServerEnv } from "@/lib/env";
-import { unsubscribeUrl } from "@/server/unsubscribe/token";
+import { oneClickUnsubscribeUrl } from "@/server/unsubscribe/token";
 import { completeCampaignIfDone, renderCampaignHtml } from "@/server/campaigns/launcher";
 import {
   marketingIdempotencyKey,
@@ -238,6 +238,10 @@ export const EmailService = {
     fromName?: string;
     replyTo?: string;
     attachments?: ProviderAttachment[];
+    /** Defaults to "[TEST] ". Seed-list placement tests pass an empty string. */
+    subjectPrefix?: string;
+    headers?: Record<string, string>;
+    tags?: Record<string, string>;
   }) {
     const env = getServerEnv();
     const provider = getEmailProvider();
@@ -250,12 +254,13 @@ export const EmailService = {
         name: input.fromName ?? brand?.fromName ?? env.SES_FROM_NAME,
       },
       replyTo: input.replyTo ?? brand?.replyTo ?? env.SES_REPLY_TO,
-      subject: `[TEST] ${input.subject}`,
+      subject: `${input.subjectPrefix ?? "[TEST] "}${input.subject}`,
       html: input.html,
       text: input.text,
       attachments: input.attachments,
       configurationSet: env.SES_CONFIGURATION_SET,
-      tags: { kind: "test" },
+      headers: input.headers,
+      tags: { kind: "test", ...input.tags },
     });
   },
 
@@ -343,7 +348,7 @@ export const EmailService = {
     // Essential and non-essential transactional emails do not get this header.
     const listUnsub =
       job.emailType === EmailType.MARKETING
-        ? unsubscribeUrl({
+        ? oneClickUnsubscribeUrl({
             email: job.recipientEmail,
             category: EmailCategory.MARKETING,
             campaignId: job.campaignId ?? undefined,
@@ -366,7 +371,7 @@ export const EmailService = {
         // (see launcher) instead of being stored per job.
         const camp = await db.campaign.findUnique({
           where: { id: job.campaignId },
-          select: { slug: true, htmlSnapshot: true, customHtml: true, template: { select: { html: true } } },
+          select: { slug: true, previewText: true, htmlSnapshot: true, customHtml: true, template: { select: { html: true } } },
         });
         const templateHtml = camp?.htmlSnapshot ?? camp?.customHtml ?? camp?.template?.html;
         if (!camp || !templateHtml) throw new ProviderError("permanent", "campaign template missing");
@@ -374,10 +379,13 @@ export const EmailService = {
           email: job.recipientEmail,
           campaignId: job.campaignId,
           slug: camp.slug,
+          previewText: camp.previewText,
           brand,
         });
-        // Plain-text campaigns also get a text/plain part.
-        if (text === undefined && plainTextSource(templateHtml) !== null) text = htmlToPlainText(html);
+        // Every campaign gets a readable text/plain alternative. Multipart
+        // messages render reliably when images/CSS are blocked and avoid an
+        // HTML-only signal without changing the visible design.
+        if (text === undefined) text = htmlToPlainText(html);
       }
       const attachments = await loadJobAttachments(job.attachmentIds);
       const result = await provider.send({

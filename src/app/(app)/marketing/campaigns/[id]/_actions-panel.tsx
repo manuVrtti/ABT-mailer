@@ -1,7 +1,7 @@
 "use client";
 
 import { useState, useTransition } from "react";
-import { Card, Input, Label, Button, Badge } from "@/components/ui";
+import { Card, Input, Textarea, Label, Button, Badge } from "@/components/ui";
 import {
   estimateCampaign,
   sendCampaignTest,
@@ -12,6 +12,7 @@ import {
 } from "../actions";
 import type { CampaignStatus } from "@prisma/client";
 import { confirmDialog } from "@/components/overlay";
+import { MIN_CAMPAIGN_SEED_INBOXES } from "@/lib/campaign-seed-inboxes";
 
 type TypeCounts = Record<"STUDENT" | "PROFESSIONAL" | "RECRUITER" | "UNKNOWN" | "NOT_SET", number>;
 
@@ -62,6 +63,12 @@ export function ActionsPanel({
   const [error, setError] = useState<string | null>(null);
 
   const isDraftOrScheduled = status === "DRAFT" || status === "SCHEDULED";
+  const seedCount = new Set(
+    testTo
+      .split(/[\s,;]+/)
+      .map((value) => value.trim().toLowerCase())
+      .filter(Boolean),
+  ).size;
 
   return (
     <div className="space-y-4">
@@ -130,21 +137,32 @@ export function ActionsPanel({
       </Card>
 
       <Card>
-        <div className="mb-2 text-sm font-medium">Send test</div>
-        <div className="flex gap-2">
-          <Input type="email" placeholder="you@abtalks.in" value={testTo} onChange={(e) => setTestTo(e.target.value)} />
+        <div className="text-sm font-medium">Five-inbox placement test</div>
+        <p className="mb-3 mt-1 text-xs text-muted-foreground">
+          Enter at least {MIN_CAMPAIGN_SEED_INBOXES} inboxes, ideally across Gmail, Google Workspace, Outlook, Yahoo and
+          iCloud. Each gets the production subject, multipart body, footer and unsubscribe headers. Inbox tabs are chosen
+          by the receiving provider, so record the observed tab in each mailbox.
+        </p>
+        <div className="space-y-2">
+          <Textarea
+            rows={3}
+            placeholder={"gmail.seed@example.com\nworkspace.seed@company.com\noutlook.seed@outlook.com\nyahoo.seed@yahoo.com\nicloud.seed@icloud.com"}
+            value={testTo}
+            onChange={(e) => setTestTo(e.target.value)}
+          />
           <Button
             type="button"
             variant="secondary"
-            disabled={pending || !testTo}
+            disabled={pending || seedCount < MIN_CAMPAIGN_SEED_INBOXES}
             onClick={() =>
               start(async () => {
+                setTestResult(null);
                 const res = await sendCampaignTest(id, testTo);
-                setTestResult(res.ok ? `Sent · ${res.providerMessageId}` : `Failed · ${res.error}`);
+                setTestResult(res.ok ? `Sent to all ${res.sent} seed inboxes.` : `Failed · ${res.error}`);
               })
             }
           >
-            Send test
+            {pending ? "Sending…" : `Send placement test (${seedCount})`}
           </Button>
         </div>
         {testResult && <div className="mt-2 text-xs text-muted-foreground">{testResult}</div>}

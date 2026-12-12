@@ -38,7 +38,13 @@ type ContactVars = Record<string, string | number | null>;
 export function renderCampaignHtml(
   templateHtml: string,
   variables: ContactVars,
-  ctx: { email: string; campaignId: string; slug: string; brand: { key: string; name: string } },
+  ctx: {
+    email: string;
+    campaignId: string;
+    slug: string;
+    previewText?: string | null;
+    brand: { key: string; name: string };
+  },
 ): string {
   let html = renderTemplate(stripPlainTextMarker(templateHtml), variables, { sanitize: true });
   html = addUtmToHtml(html, { source: "email", medium: "campaign", campaign: ctx.slug });
@@ -48,8 +54,25 @@ export function renderCampaignHtml(
     campaignId: ctx.campaignId,
     brandKey: ctx.brand.key,
   });
-  html += `<div style="margin-top:32px;padding-top:16px;border-top:1px solid #eaeaea;font-size:12px;color:#888;text-align:center;font-family:Arial,sans-serif;">${escapeHtml(ctx.brand.name)} · This email was sent to ${ctx.email}. <a href="${unsubUrl}" style="color:#888;text-decoration:underline;">Unsubscribe</a>.</div>`;
-  return html;
+  const footer = `<div style="margin-top:32px;padding-top:16px;border-top:1px solid #eaeaea;font-size:12px;color:#888;text-align:center;font-family:Arial,sans-serif;">${escapeHtml(ctx.brand.name)} · This email was sent to ${escapeHtml(ctx.email)}. <a href="${unsubUrl}" style="color:#888;text-decoration:underline;">Unsubscribe</a>.</div>`;
+  return addCampaignPresentation(html, ctx.previewText, footer);
+}
+
+/** Add preview text and the compliance footer inside <body> when one exists. */
+export function addCampaignPresentation(html: string, previewText: string | null | undefined, footer: string): string {
+  const preview = previewText?.trim()
+    ? `<div aria-hidden="true" style="display:none!important;max-height:0;max-width:0;opacity:0;overflow:hidden;mso-hide:all;visibility:hidden;">${escapeHtml(previewText.trim())}</div>`
+    : "";
+
+  let out = html;
+  if (preview) {
+    const bodyOpen = /<body\b[^>]*>/i.exec(out);
+    out = bodyOpen
+      ? `${out.slice(0, bodyOpen.index + bodyOpen[0].length)}${preview}${out.slice(bodyOpen.index + bodyOpen[0].length)}`
+      : `${preview}${out}`;
+  }
+  const bodyClose = /<\/body\s*>/i.exec(out);
+  return bodyClose ? `${out.slice(0, bodyClose.index)}${footer}${out.slice(bodyClose.index)}` : `${out}${footer}`;
 }
 
 function escapeHtml(s: string): string {

@@ -10,6 +10,7 @@ const PUBLIC_PATHS = [
   "/api/emails/transactional", // HMAC-signed, own auth
   "/api/conversions", // HMAC-signed, own auth
   "/api/qstash", // QStash-signed worker endpoints, own auth
+  "/api/unsubscribe", // signed-token one-click endpoint, own auth
   "/unsubscribe", // signed-token, own auth
   "/favicon.ico",
 ];

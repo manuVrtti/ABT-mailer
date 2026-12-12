@@ -1,6 +1,10 @@
 import { describe, expect, it, beforeAll } from "vitest";
 import { EmailCategory } from "@prisma/client";
-import { createUnsubscribeToken, verifyUnsubscribeToken } from "@/server/unsubscribe/token";
+import {
+  createUnsubscribeToken,
+  oneClickUnsubscribeUrl,
+  verifyUnsubscribeToken,
+} from "@/server/unsubscribe/token";
 
 beforeAll(() => {
   // Minimum env required by getServerEnv() when unsubscribe/token calls it.
@@ -39,6 +43,13 @@ describe("unsubscribe token", () => {
     const a = createUnsubscribeToken({ email: "x@y.z", category: EmailCategory.MARKETING, campaignId: "c1" });
     const b = createUnsubscribeToken({ email: "x@y.z", category: EmailCategory.MARKETING, campaignId: "c1" });
     expect(a).toBe(b);
+  });
+
+  it("builds a signed machine endpoint for one-click headers", () => {
+    const url = oneClickUnsubscribeUrl({ email: "x@y.z", category: EmailCategory.MARKETING });
+    expect(url).toMatch(/^http:\/\/localhost:3000\/api\/unsubscribe\/one-click\?t=.+/);
+    const token = new URL(url).searchParams.get("t");
+    expect(verifyUnsubscribeToken(token ?? "")?.email).toBe("x@y.z");
   });
 
   it("rejects a tampered payload", () => {

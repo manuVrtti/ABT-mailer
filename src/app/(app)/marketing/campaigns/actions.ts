@@ -3,9 +3,9 @@
 import { revalidatePath } from "next/cache";
 import { redirect } from "next/navigation";
 import { z } from "zod";
-import { CampaignStatus, EmailJobStatus, Prisma, Role } from "@prisma/client";
+import { CampaignStatus, EmailCategory, EmailJobStatus, Prisma, Role } from "@prisma/client";
 import { db } from "@/lib/db";
-import { htmlToPlainText, plainTextSource, plainTextToEmailHtml, stripPlainTextMarker } from "@/lib/plain-text-email";
+import { htmlToPlainText, plainTextToEmailHtml } from "@/lib/plain-text-email";
 import { requireRole } from "@/lib/auth/session";
 import { computeAudience } from "@/server/segments/compile";
 import { ruleTreeSchema } from "@/server/segments/schema";
@@ -19,6 +19,9 @@ import { logger } from "@/lib/logger";
 import { brandForAddress, defaultBrand, listBrands, senderBrand } from "@/server/brands";
 import { canSendAs, canUseTemplate, contactListWhere, currentScope } from "@/server/access/scope";
 import { requirePermission } from "@/server/access/permissions";
+import { parseCampaignSeedInboxes } from "@/lib/campaign-seed-inboxes";
+import { oneClickUnsubscribeUrl } from "@/server/unsubscribe/token";
+import { renderCampaignHtml } from "@/server/campaigns/launcher";
 
 function slugify(name: string): string {
   return (
@@ -289,31 +292,62 @@ export async function updateCampaignDesign(formData: FormData) {
   redirect(`/marketing/campaigns/${id}/edit`);
 }
 
-export async function sendCampaignTest(campaignId: string, to: string) {
+export async function sendCampaignTest(campaignId: string, rawRecipients: string) {
   await requirePermission("campaigns.manage");
   await assertCampaignAccess(campaignId);
+  const recipients = parseCampaignSeedInboxes(rawRecipients);
+  if (!recipients.ok) return { ok: false as const, error: recipients.error };
   const campaign = await db.campaign.findUnique({ where: { id: campaignId }, include: { template: true } });
   const designHtml = campaign?.customHtml ?? campaign?.template?.html;
-  if (!campaign || !designHtml) return { ok: false, error: "campaign design not found" };
-  const sample = Object.fromEntries(
-    [...extractVariables(campaign.subject), ...extractVariables(designHtml)].map((v) => [v, `sample_${v}`]),
-  );
-  try {
-    const subject = renderTemplate(campaign.subject, sample);
-    const html = renderTemplate(stripPlainTextMarker(designHtml), sample, { sanitize: true });
-    const res = await EmailService.sendTest({
-      to,
-      subject,
-      html,
-      text: plainTextSource(designHtml) !== null ? htmlToPlainText(html) : undefined,
-      fromEmail: campaign.fromEmail,
-      fromName: campaign.fromName,
-      replyTo: campaign.replyTo ?? undefined,
+  if (!campaign || !designHtml) return { ok: false as const, error: "campaign design not found" };
+  const brand = await brandForAddress(campaign.fromEmail);
+  const variables = [...new Set([...extractVariables(campaign.subject), ...extractVariables(designHtml)])];
+  const results: Array<{ email: string; ok: boolean; providerMessageId?: string; error?: string }> = [];
+
+  // Send independently: each seed inbox receives the recipient-specific
+  // unsubscribe URL and exact production headers/body shape.
+  for (const email of recipients.emails) {
+    const sample = Object.fromEntries(variables.map((v) => [v, v === "email" ? email : `sample_${v}`]));
+    const listUnsub = oneClickUnsubscribeUrl({
+      email,
+      category: EmailCategory.MARKETING,
+      campaignId: campaign.id,
+      brandKey: brand.key,
     });
-    return { ok: true, providerMessageId: res.providerMessageId };
-  } catch (err) {
-    return { ok: false, error: (err as Error).message };
+    try {
+      const subject = renderTemplate(campaign.subject, sample);
+      const html = renderCampaignHtml(designHtml, sample, {
+        email,
+        campaignId: campaign.id,
+        slug: campaign.slug,
+        previewText: campaign.previewText,
+        brand,
+      });
+      const res = await EmailService.sendTest({
+        to: email,
+        subject,
+        subjectPrefix: "",
+        html,
+        text: htmlToPlainText(html),
+        fromEmail: campaign.fromEmail,
+        fromName: campaign.fromName,
+        replyTo: campaign.replyTo ?? undefined,
+        headers: {
+          "List-Unsubscribe": `<${listUnsub}>`,
+          "List-Unsubscribe-Post": "List-Unsubscribe=One-Click",
+        },
+        tags: { kind: "seed", campaignId: campaign.id },
+      });
+      results.push({ email, ok: true, providerMessageId: res.providerMessageId });
+    } catch (err) {
+      results.push({ email, ok: false, error: (err as Error).message });
+    }
   }
+
+  const sent = results.filter((result) => result.ok).length;
+  return sent === results.length
+    ? { ok: true as const, sent, results }
+    : { ok: false as const, error: `Sent to ${sent} of ${results.length} seed inboxes.`, sent, results };
 }
 
 /**
