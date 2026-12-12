@@ -20,7 +20,7 @@ import { normalizeEmail } from "@/lib/utils";
  * an admin.
  */
 
-interface UnsubscribeClaims {
+export interface UnsubscribeClaims {
   email: string;
   category: EmailCategory;
   campaignId?: string;
@@ -81,4 +81,11 @@ export function unsubscribeUrl(claims: UnsubscribeClaims): string {
   const env = getServerEnv();
   const token = createUnsubscribeToken(claims);
   return `${env.NEXT_PUBLIC_APP_URL}/unsubscribe?t=${encodeURIComponent(token)}`;
+}
+
+/** Machine endpoint advertised in RFC 8058 List-Unsubscribe headers. */
+export function oneClickUnsubscribeUrl(claims: UnsubscribeClaims): string {
+  const env = getServerEnv();
+  const token = createUnsubscribeToken(claims);
+  return `${env.NEXT_PUBLIC_APP_URL}/api/unsubscribe/one-click?t=${encodeURIComponent(token)}`;
 }
