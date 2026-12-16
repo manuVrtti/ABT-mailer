@@ -13,6 +13,11 @@ on:
   push:
     branches: [main]
   workflow_dispatch:
+    inputs:
+      staged_deployment:
+        description: Reuse a verified Mail Intelligence production build
+        required: false
+        type: string
 
 # One deploy at a time; a newer push replaces a queued one.
 concurrency:
@@ -40,16 +45,26 @@ jobs:
         if: github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/feature/mail-intelligence'
         env:
           VERCEL_TOKEN: ${{ secrets.VERCEL_TOKEN }}
+          STAGED_DEPLOYMENT: ${{ inputs.staged_deployment }}
         run: |
           set -euo pipefail
-          deployment=$(vercel deploy --prod --skip-domain --yes --token "$VERCEL_TOKEN" --build-env MAIL_INTELLIGENCE_RELEASE_MIGRATE=1)
+          deployment="$STAGED_DEPLOYMENT"
+          if [[ -z "$deployment" ]]; then
+            deployment=$(vercel deploy --prod --skip-domain --yes --token "$VERCEL_TOKEN" --build-env MAIL_INTELLIGENCE_RELEASE_MIGRATE=1)
+          fi
           [[ "$deployment" =~ ^https://[a-zA-Z0-9.-]+\.vercel\.app$ ]]
           logs=$(mktemp)
           vercel inspect "$deployment" --logs --token "$VERCEL_TOKEN" > "$logs" 2>&1
           grep -F 'Mail Intelligence production schema ready.' "$logs"
           grep -F 'Mail Intelligence setup:' "$logs"
-          vercel curl "$deployment/api/health" --token "$VERCEL_TOKEN" -- --fail --silent --show-error | jq -e '.ok == true'
-          vercel curl "$deployment/api/qstash/mail-intelligence" --token "$VERCEL_TOKEN" -- --silent --show-error -X POST --data '{}' | jq -e '.error == "invalid_signature"'
+          response=$(mktemp)
+          headers=$(mktemp)
+          vercel curl "$deployment/api/health" --token "$VERCEL_TOKEN" -- --silent --show-error --max-time 25 --dump-header "$headers" --output "$response"
+          awk '/^HTTP/{print $1, $2}' "$headers"
+          jq -e '.ok == true' "$response"
+          vercel curl "$deployment/api/qstash/mail-intelligence" --token "$VERCEL_TOKEN" -- --silent --show-error --max-time 25 -X POST --data '{}' --dump-header "$headers" --output "$response"
+          awk '/^HTTP/{print $1, $2}' "$headers"
+          jq -e '.error == "invalid_signature"' "$response"
           printf 'Verified staged deployment %s\n' "$deployment"
           vercel promote "$deployment" --yes --token "$VERCEL_TOKEN"
           curl --fail --silent --show-error --retry 5 https://klymb-mailer.vercel.app/api/health | jq -e '.ok == true'
