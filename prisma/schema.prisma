@@ -458,6 +458,11 @@ model Campaign {
   htmlSnapshot   String?        @db.Text @map("html_snapshot")
   // Campaign-only design (pasted HTML) used instead of a library template.
   customHtml     String?        @db.Text @map("custom_html")
+  intelligenceProjectId String? @map("intelligence_project_id")
+  intelligencePlainText String? @db.Text @map("intelligence_plain_text")
+  intelligenceApprovalHash String? @map("intelligence_approval_hash")
+  intelligenceApprovedById String? @map("intelligence_approved_by_id")
+  intelligenceApprovedAt DateTime? @map("intelligence_approved_at")
   // Optional conversion goal: { kind, ref? } (src/server/conversions/kinds.ts).
   // Without one, any Klymb action counts as a conversion.
   conversionGoal Json?          @map("conversion_goal")
@@ -487,6 +492,7 @@ model Campaign {
 
   @@index([status])
   @@index([scheduledAt])
+  @@index([intelligenceProjectId])
   @@map("campaigns")
 }
 
@@ -570,6 +576,7 @@ model EmailJob {
   contact          MarketingContact?  @relation(fields: [contactId], references: [id])
   registeredRef    RegisteredUserRef? @relation(fields: [registeredUserRefId], references: [id])
   campaignRecipient CampaignRecipient?
+  inboxCheckResult InboxCheckResult?
   logs             EmailLog[]
   events           EmailEvent[]
 
@@ -901,4 +908,136 @@ model ConversionEvent {
   @@index([campaignId, stage])
   @@index([email])
   @@map("conversion_events")
+}
+
+// ---------------------------------------------------------------------------
+// Inbox check: send versions of a campaign to a few test Gmail accounts
+// (seeds) and read which tab each landed in. See docs/ops/inbox-check.md.
+// ---------------------------------------------------------------------------
+
+enum InboxPlacement {
+  PENDING
+  PRIMARY
+  PROMOTIONS
+  UPDATES
+  SOCIAL
+  FORUMS
+  SPAM
+  NOT_FOUND
+  FAILED
+  INCONCLUSIVE
+  SUPPRESSED
+}
+
+// A test Gmail account connected with read-only Gmail access.
+model InboxSeed {
+  id            String   @id @default(cuid())
+  email         String   @unique
+  // Google refresh token, AES-256-GCM encrypted (src/server/inbox-check/crypto.ts).
+  refreshToken  String   @map("refresh_token") @db.Text
+  disconnectedAt DateTime? @map("disconnected_at")
+  connectedById String?  @map("connected_by_id")
+  lastError     String?  @map("last_error")
+  createdAt     DateTime @default(now()) @map("created_at")
+  updatedAt     DateTime @updatedAt @map("updated_at")
+
+  results InboxCheckResult[]
+
+  @@map("inbox_seeds")
+}
+
+// One run: the versions tested and the sender they went out as.
+model InboxCheck {
+  id          String   @id @default(cuid())
+  name        String
+  campaignId  String?  @map("campaign_id")
+  fromEmail   String   @map("from_email")
+  fromName    String   @map("from_name")
+  replyTo     String?  @map("reply_to")
+  // [{ key, label, subject, previewText, html, why }]
+  variants    Json
+  aiSummary   String?  @map("ai_summary") @db.Text
+  createdById String?  @map("created_by_id")
+  createdAt   DateTime @default(now()) @map("created_at")
+
+  projectId String? @map("project_id")
+  project MailIntelligenceProject? @relation(fields: [projectId], references: [id], onDelete: SetNull)
+  optimizationId String? @map("optimization_id")
+  optimization MailIntelligenceOptimization? @relation(fields: [optimizationId], references: [id], onDelete: SetNull)
+  round Int?
+  requestKey String? @unique @map("request_key")
+  lastPolledAt DateTime? @map("last_polled_at")
+  trackingMode String @default("standard") @map("tracking_mode")
+  results InboxCheckResult[]
+
+  @@index([projectId, createdAt])
+  @@unique([optimizationId, round])
+  @@index([createdAt])
+  @@map("inbox_checks")
+}
+
+// One version sent to one seed, and where it landed.
+model InboxCheckResult {
+  id                String         @id @default(cuid())
+  checkId           String         @map("check_id")
+  seedId            String         @map("seed_id")
+  variantKey        String         @map("variant_key")
+  // Sent as the X-Inbox-Check header, to find this exact mail in the seed's Gmail.
+  marker            String         @unique
+  placement         InboxPlacement @default(PENDING)
+  providerMessageId String?        @map("provider_message_id")
+  error             String?
+  sentAt            DateTime?      @map("sent_at")
+  checkedAt         DateTime?      @map("checked_at")
+
+  emailJobId String? @unique @map("email_job_id")
+  emailJob EmailJob? @relation(fields: [emailJobId], references: [id], onDelete: SetNull)
+  receivedEvidence Json? @map("received_evidence")
+
+  check InboxCheck @relation(fields: [checkId], references: [id], onDelete: Cascade)
+  seed  InboxSeed  @relation(fields: [seedId], references: [id], onDelete: Cascade)
+
+  @@unique([checkId, seedId, variantKey])
+  @@map("inbox_check_results")
+}
+
+model MailIntelligenceProject {
+  id String @id @default(cuid())
+  name String
+  brief Json
+  variants Json
+  revision Int @default(1)
+  intakeRequestKey String? @unique @map("intake_request_key")
+  createdById String @map("created_by_id")
+  createdAt DateTime @default(now()) @map("created_at")
+  updatedAt DateTime @updatedAt @map("updated_at")
+
+  inboxChecks InboxCheck[]
+  optimizations MailIntelligenceOptimization[]
+
+  @@index([updatedAt])
+  @@map("mail_intelligence_projects")
+}
+
+model MailIntelligenceOptimization {
+  id String @id @default(cuid())
+  projectId String @map("project_id")
+  project MailIntelligenceProject @relation(fields: [projectId], references: [id], onDelete: Cascade)
+  baselineCheckId String @map("baseline_check_id")
+  requestKey String @unique @map("request_key")
+  variable String
+  maxRounds Int @default(3) @map("max_rounds")
+  nextRound Int @default(1) @map("next_round")
+  workerLeaseUntil DateTime? @map("worker_lease_until")
+  status String @default("RUNNING")
+  error String?
+  recommendedVariant Json? @map("recommended_variant")
+  createdById String @map("created_by_id")
+  createdAt DateTime @default(now()) @map("created_at")
+  updatedAt DateTime @updatedAt @map("updated_at")
+
+  checks InboxCheck[]
+
+  @@index([projectId, createdAt])
+  @@map("mail_intelligence_optimizations")
 }

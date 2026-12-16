@@ -24,6 +24,8 @@ import {
   updateCampaignSubject,
   updateCampaignDesign,
 } from "../../actions";
+import { IntelligenceApproval } from "./_intelligence-approval";
+import { hasIntelligenceApproval } from "@/server/mail-intelligence/approval";
 import { ActionsPanel } from "../_actions-panel";
 import { RecipientsPicker } from "./_recipients-picker";
 import { DesignStudio } from "./_design-studio";
@@ -46,12 +48,12 @@ export default async function CampaignEditPage({
   params: { id: string };
   searchParams: { open?: string; senderError?: string };
 }) {
-  await requirePermission("campaigns.manage");
+  const user = await requirePermission("campaigns.manage");
   const campaign = await db.campaign.findUnique({
     where: { id: params.id },
     include: {
-      template: { select: { id: true, name: true, category: true } },
-      segment: { select: { id: true, name: true, audienceSize: true } },
+      template: { select: { id: true, name: true, category: true, html: true } },
+      segment: { select: { id: true, name: true, audienceSize: true, rules: true } },
       list: { select: { id: true, name: true, _count: { select: { members: true } } } },
     },
   });
@@ -61,6 +63,7 @@ export default async function CampaignEditPage({
     redirect(`/marketing/campaigns/${campaign.id}`);
   }
 
+  const studioApproved = hasIntelligenceApproval(campaign, campaign.customHtml ?? campaign.template?.html, campaign.segment?.rules);
   const open = normalizeOpen(searchParams.open);
 
   const listIds = campaignListIds(campaign);
@@ -119,7 +122,9 @@ export default async function CampaignEditPage({
       </div>
 
       {/* Send / schedule footer — always visible; controls disabled until all sections are ready. */}
-      <div className="mt-4">
+      <div className="mt-4 space-y-4">
+        {campaign.intelligenceProjectId && <IntelligenceApproval campaignId={campaign.id}
+          projectId={campaign.intelligenceProjectId} approved={studioApproved} canApprove={allReady && user.role === "ADMIN"} />}
         {allReady ? (
           <ActionsPanel
             id={campaign.id}
@@ -127,6 +132,8 @@ export default async function CampaignEditPage({
             audienceSize={audienceSize}
             audienceTypes={summary.types}
             klymbLists={summary.klymbLists}
+            studio={!!campaign.intelligenceProjectId}
+            productionApproved={studioApproved}
           />
         ) : (
           <Card className="border-dashed">

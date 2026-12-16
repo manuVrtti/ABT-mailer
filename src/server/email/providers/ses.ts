@@ -10,9 +10,10 @@ import { logger } from "@/lib/logger";
 export class SESProvider implements EmailProvider {
   readonly name = "ses";
   private readonly client: SESv2Client;
+  private readonly singleAttempt: SESv2Client;
 
   constructor(opts: { region: string; accessKeyId?: string; secretAccessKey?: string }) {
-    this.client = new SESv2Client({
+    const config = {
       region: opts.region,
       // Prefer explicit env; otherwise fall back to the AWS default credential
       // chain (useful on Vercel with an OIDC-issued role in future).
@@ -20,7 +21,9 @@ export class SESProvider implements EmailProvider {
         opts.accessKeyId && opts.secretAccessKey
           ? { accessKeyId: opts.accessKeyId, secretAccessKey: opts.secretAccessKey }
           : undefined,
-    });
+    };
+    this.client = new SESv2Client(config);
+    this.singleAttempt = new SESv2Client({ ...config, maxAttempts: 1 });
   }
 
   async send(payload: ProviderSendPayload): Promise<ProviderSendResult> {
@@ -66,7 +69,7 @@ export class SESProvider implements EmailProvider {
     });
 
     try {
-      const res = await this.client.send(cmd);
+      const res = await (payload.noProviderRetry ? this.singleAttempt : this.client).send(cmd);
       const providerMessageId = res.MessageId;
       if (!providerMessageId) {
         throw new ProviderError("transient", "SES returned no MessageId");

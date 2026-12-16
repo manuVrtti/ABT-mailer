@@ -13,6 +13,7 @@ import {
   ChevronsRight,
   DatabaseZap,
   FileText,
+  Inbox,
   Filter,
   LayoutDashboard,
   ListChecks,
@@ -55,7 +56,7 @@ export type NavCounts = {
   deliveryLogs: number;
 };
 
-type NavItem = { href: string; label: string; icon: LucideIcon; live?: keyof NavCounts; needs?: Permission };
+type NavItem = { href: string; label: string; icon: LucideIcon; live?: keyof NavCounts; needs?: Permission; klymbOnly?: boolean };
 type NavSection = { label?: string; items: NavItem[] };
 
 const SECTIONS: NavSection[] = [
@@ -71,6 +72,7 @@ const SECTIONS: NavSection[] = [
         needs: "campaigns.manage",
       },
       { href: "/marketing/customize", label: "Customize mail", icon: Send, needs: "personal.manage" },
+      { href: "/marketing/mail-intelligence", label: "Mail Intelligence", icon: Inbox, needs: "campaigns.manage", klymbOnly: true },
       { href: "/marketing/contacts", label: "Contacts", icon: Users, needs: "contacts.manage" },
       { href: "/marketing/segments", label: "Segments", icon: Filter, needs: "contacts.manage" },
       { href: "/marketing/templates", label: "Templates", icon: FileText, needs: "templates.manage" },
@@ -169,6 +171,8 @@ const CRUMB: Record<string, string | null> = {
   templates: "Templates",
   analytics: "Analytics",
   conversions: "Conversions",
+  "mail-intelligence": "Mail Intelligence",
+  "inbox-check": "Inbox Check",
   "klymb-actions": "Klymb actions",
   realtime: "Real time",
   events: "Events",
@@ -221,15 +225,16 @@ export function AppShell({
   const canOpen = (p?: Permission) => !p || access.includes(p);
   const canDo = (p?: Permission) => !p || permissions.includes(p);
   const createItems = CREATE.filter((c) => canDo(c.needs) && (klymb || c.href !== KLYMB_NEW));
+  const canOpenItem = (item: NavItem) => canOpen(item.needs) && (!item.klymbOnly || klymb);
   const navSections = SECTIONS.map((sec) => ({
     ...sec,
-    items: sec.items.filter((i) => canOpen(i.needs)),
+    items: sec.items.filter(canOpenItem),
   })).filter((sec) => sec.items.length > 0);
   // Settings pages other than "Your account" are admin-only.
   const settingsHref = isAdmin ? "/settings" : "/settings/account";
   const hidden = new Set([
     ...SECTIONS.flatMap((x) => x.items)
-      .filter((i) => !canOpen(i.needs))
+      .filter((i) => !canOpenItem(i))
       .map((i) => i.href),
     ...CREATE.filter((c) => !createItems.includes(c)).map((c) => c.href),
     ...(canOpen("contacts.manage") ? [] : ["/marketing/contacts/lists"]),

@@ -16,6 +16,7 @@ export interface ProviderSendPayload {
   text?: string;
   /** SES uses this for event correlation; the mock echoes it. */
   configurationSet?: string;
+  noProviderRetry?: boolean;
   /** Custom headers (list-unsubscribe, correlation ids, etc.). */
   headers?: Record<string, string>;
   /**

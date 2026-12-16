@@ -4,7 +4,9 @@ import { db } from "@/lib/db";
 import { logger } from "@/lib/logger";
 import { normalizeEmail } from "@/lib/utils";
 import { getServerEnv } from "@/lib/env";
-import { oneClickUnsubscribeUrl } from "@/server/unsubscribe/token";
+import { INBOX_CHECK_EVENT, inboxAllowed } from "@/server/mail-intelligence/seeds";
+import { renderCampaignText } from "@/server/mail-intelligence/presentation";
+import { oneClickUnsubscribeUrl, unsubscribeUrl } from "@/server/unsubscribe/token";
 import { completeCampaignIfDone, renderCampaignHtml } from "@/server/campaigns/launcher";
 import {
   marketingIdempotencyKey,
@@ -283,6 +285,23 @@ export const EmailService = {
       return { skipped: true, reason: "already_sent" as const };
     }
 
+    const isSeed = job.eventType === INBOX_CHECK_EVENT;
+    const seedResult = isSeed ? await db.inboxCheckResult.findUnique({
+      where: { emailJobId: job.id },
+      select: { marker: true, placement: true, seed: { select: { email: true, disconnectedAt: true } },
+        check: { select: { trackingMode: true, optimization: { select: { status: true } } } } },
+    }) : null;
+    if (isSeed && (!seedResult || seedResult.placement !== "PENDING" || seedResult.seed.disconnectedAt || seedResult.seed.email !== job.recipientEmail ||
+        !inboxAllowed(job.recipientEmail) || seedResult.check.optimization?.status === "CANCELLED" ||
+        (seedResult.check.trackingMode === "no-tracking" &&
+          process.env.MAIL_INTELLIGENCE_NO_TRACKING_ENABLED !== "true"))) {
+      await db.emailJob.updateMany({ where: { id: job.id, status: { in: ["PENDING", "QUEUED"] } },
+        data: { status: EmailJobStatus.SKIPPED, errorCode: "seed_not_authorized" } });
+      return { skipped: true, reason: "seed_not_authorized" };
+    }
+    // Seed jobs are at-most-once when the provider response is ambiguous.
+    if (isSeed && job.status === "SENDING") return { skipped: true, reason: "seed_already_claimed" };
+
     // Campaign-level pause / cancel takes effect mid-flight. The worker leaves
     // paused jobs PENDING so a resume can re-enqueue them; cancelled jobs are
     // marked SKIPPED and drop out of the pipeline.
@@ -338,10 +357,17 @@ export const EmailService = {
       return { skipped: true, reason: suppression.reason };
     }
 
-    await db.emailJob.update({
-      where: { id: job.id },
-      data: { status: EmailJobStatus.SENDING, attempts: { increment: 1 } },
-    });
+    if (isSeed) {
+      const claim = await db.emailJob.updateMany({
+        where: { id: job.id, status: { in: ["PENDING", "QUEUED"] } },
+        data: { status: EmailJobStatus.SENDING, attempts: { increment: 1 } },
+      });
+      if (!claim.count) return { skipped: true, reason: "seed_already_claimed" };
+    } else {
+      await db.emailJob.update({
+        where: { id: job.id }, data: { status: EmailJobStatus.SENDING, attempts: { increment: 1 } },
+      });
+    }
 
     const provider = getEmailProvider();
     // RFC 8058 one-click List-Unsubscribe for marketing sends.
@@ -360,6 +386,7 @@ export const EmailService = {
       headers["List-Unsubscribe"] = `<${listUnsub}>`;
       headers["List-Unsubscribe-Post"] = "List-Unsubscribe=One-Click";
     }
+    if (seedResult) headers["X-Inbox-Check"] = seedResult.marker;
     if (job.emailType === EmailType.TRANSACTIONAL) {
       Object.assign(headers, storedRawHeaders(job.variables));
     }
@@ -371,7 +398,7 @@ export const EmailService = {
         // (see launcher) instead of being stored per job.
         const camp = await db.campaign.findUnique({
           where: { id: job.campaignId },
-          select: { slug: true, previewText: true, htmlSnapshot: true, customHtml: true, template: { select: { html: true } } },
+          select: { intelligenceProjectId: true, intelligencePlainText: true, slug: true, previewText: true, htmlSnapshot: true, customHtml: true, template: { select: { html: true } } },
         });
         const templateHtml = camp?.htmlSnapshot ?? camp?.customHtml ?? camp?.template?.html;
         if (!camp || !templateHtml) throw new ProviderError("permanent", "campaign template missing");
@@ -379,12 +406,19 @@ export const EmailService = {
           email: job.recipientEmail,
           campaignId: job.campaignId,
           slug: camp.slug,
-          previewText: camp.previewText,
+          previewText: camp.intelligenceProjectId && camp.previewText
+            ? renderTemplate(camp.previewText, (job.variables ?? {}) as Record<string, string>, { escape: false })
+            : camp.previewText,
           brand,
         });
         // Every campaign gets a readable text/plain alternative. Multipart
         // messages render reliably when images/CSS are blocked and avoid an
         // HTML-only signal without changing the visible design.
+        if (camp.intelligenceProjectId) {
+          text = renderCampaignText(camp.intelligencePlainText, html, (job.variables ?? {}) as Record<string, string>,
+            camp.slug, unsubscribeUrl({ email: job.recipientEmail, category: EmailCategory.MARKETING,
+              campaignId: job.campaignId, brandKey: brand.key }));
+        }
         if (text === undefined) text = htmlToPlainText(html);
       }
       const attachments = await loadJobAttachments(job.attachmentIds);
@@ -398,7 +432,8 @@ export const EmailService = {
         subject: job.subject,
         html: html ?? "",
         text,
-        configurationSet: env.SES_CONFIGURATION_SET,
+        configurationSet: seedResult?.check.trackingMode === "no-tracking" ? "klymb-no-tracking" : env.SES_CONFIGURATION_SET,
+        noProviderRetry: isSeed,
         headers: Object.keys(headers).length > 0 ? headers : undefined,
         attachments,
         tags: {
@@ -410,8 +445,8 @@ export const EmailService = {
       });
 
       const writes: Prisma.PrismaPromise<unknown>[] = [
-        db.emailJob.update({
-          where: { id: job.id },
+        db.emailJob.updateMany({
+          where: { id: job.id, status: EmailJobStatus.SENDING },
           data: {
             status: EmailJobStatus.SENT,
             sentAt: new Date(),
@@ -431,6 +466,11 @@ export const EmailService = {
           },
         }),
       ];
+      if (isSeed) {
+        writes.push(db.emailJob.update({
+          where: { id: job.id }, data: { sentAt: new Date(), providerMessageId: result.providerMessageId },
+        }));
+      }
       if (job.campaignId) {
         writes.push(
           db.campaign.update({
@@ -449,9 +489,9 @@ export const EmailService = {
       return { skipped: false, providerMessageId: result.providerMessageId };
     } catch (err) {
       const providerErr = err instanceof ProviderError ? err : new ProviderError("transient", (err as Error).message);
-      const retryable = providerErr.kind === "throttled" || providerErr.kind === "transient";
-      await db.emailJob.update({
-        where: { id: job.id },
+      const retryable = !isSeed && (providerErr.kind === "throttled" || providerErr.kind === "transient");
+      await db.emailJob.updateMany({
+        where: { id: job.id, ...(isSeed ? { status: EmailJobStatus.SENDING } : {}) },
         data: {
           status: retryable ? EmailJobStatus.PENDING : EmailJobStatus.FAILED,
           errorCode: providerErr.code ?? providerErr.kind,

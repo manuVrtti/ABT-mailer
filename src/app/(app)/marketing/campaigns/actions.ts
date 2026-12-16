@@ -21,6 +21,7 @@ import { canSendAs, canUseTemplate, contactListWhere, currentScope } from "@/ser
 import { requirePermission } from "@/server/access/permissions";
 import { parseCampaignSeedInboxes } from "@/lib/campaign-seed-inboxes";
 import { oneClickUnsubscribeUrl } from "@/server/unsubscribe/token";
+import { hasIntelligenceApproval } from "@/server/mail-intelligence/approval";
 import { renderCampaignHtml } from "@/server/campaigns/launcher";
 
 function slugify(name: string): string {
@@ -51,6 +52,14 @@ async function hasCampaignAccess(id: string): Promise<boolean> {
 
 async function assertCampaignAccess(id: string): Promise<void> {
   if (!(await hasCampaignAccess(id))) throw new Error("You don't have access to this campaign's sender.");
+}
+
+async function updateEditableCampaign(id: string, data: Prisma.CampaignUncheckedUpdateManyInput) {
+  const updated = await db.campaign.updateMany({
+    where: { id, OR: [{ intelligenceProjectId: null }, { status: "DRAFT" }] },
+    data,
+  });
+  if (!updated.count) throw new Error("Only draft Studio campaigns can change sender, audience, subject or design.");
 }
 
 // Create a fresh DRAFT. Only the campaign name is required — sender defaults
@@ -154,7 +163,7 @@ export async function updateCampaignSender(formData: FormData) {
   if (!senderBrand(await listBrands(), parsed.fromEmail)) {
     back(`${parsed.fromEmail} can't send yet — its domain isn't verified in SES. Pick another sender, or click "Check SES" in Settings → Senders once it's verified.`);
   }
-  await db.campaign.update({ where: { id }, data: parsed });
+  await updateEditableCampaign(id, parsed);
   await db.auditLog.create({
     data: { userId: user.id, action: "campaign.update_sender", resource: `campaign:${id}`, result: "success" },
   });
@@ -187,7 +196,7 @@ export async function updateCampaignAudience(formData: FormData) {
     throw new Error("Select at least one list or a segment");
   }
 
-  await db.campaign.update({ where: { id }, data });
+  await updateEditableCampaign(id, data);
   await db.auditLog.create({
     data: { userId: user.id, action: "campaign.update_audience", resource: `campaign:${id}`, result: "success" },
   });
@@ -209,7 +218,7 @@ export async function updateCampaignSubject(formData: FormData) {
     subject: formData.get("subject"),
     previewText: formData.get("previewText") || undefined,
   });
-  await db.campaign.update({ where: { id }, data: parsed });
+  await updateEditableCampaign(id, parsed);
   await db.auditLog.create({
     data: { userId: user.id, action: "campaign.update_subject", resource: `campaign:${id}`, result: "success" },
   });
@@ -237,7 +246,7 @@ export async function updateCampaignDesign(formData: FormData) {
     const text = String(formData.get("text") ?? "");
     if (!text.trim()) throw new Error("Write your message first");
     if (text.length > 100_000) throw new Error("The message is too long (max 100,000 characters)");
-    await db.campaign.update({ where: { id }, data: { customHtml: plainTextToEmailHtml(text), templateId: null } });
+    await updateEditableCampaign(id, { customHtml: plainTextToEmailHtml(text), templateId: null });
     action = "campaign.update_design";
   } else if (mode === "html") {
     const html = String(formData.get("html") ?? "");
@@ -272,17 +281,17 @@ export async function updateCampaignDesign(formData: FormData) {
           result: "success",
         },
       });
-      await db.campaign.update({ where: { id }, data: { templateId: template.id, customHtml: null } });
+      await updateEditableCampaign(id, { templateId: template.id, customHtml: null });
       revalidatePath("/marketing/templates");
     } else {
-      await db.campaign.update({ where: { id }, data: { customHtml: html, templateId: null } });
+      await updateEditableCampaign(id, { customHtml: html, templateId: null });
     }
     action = "campaign.update_design";
   } else {
     const templateId = z.string().min(1).parse(formData.get("templateId"));
     const template = await db.emailTemplate.findUnique({ where: { id: templateId }, select: { brandKey: true } });
     if (!template || !canUseTemplate(await currentScope(), template)) throw new Error("You can't use that template.");
-    await db.campaign.update({ where: { id }, data: { templateId, customHtml: null } });
+    await updateEditableCampaign(id, { templateId, customHtml: null });
   }
 
   await db.auditLog.create({
@@ -299,6 +308,7 @@ export async function sendCampaignTest(campaignId: string, rawRecipients: string
   if (!recipients.ok) return { ok: false as const, error: recipients.error };
   const campaign = await db.campaign.findUnique({ where: { id: campaignId }, include: { template: true } });
   const designHtml = campaign?.customHtml ?? campaign?.template?.html;
+  if (campaign?.intelligenceProjectId) return { ok: false as const, error: "Run allowlisted tests in Mail Intelligence." };
   if (!campaign || !designHtml) return { ok: false as const, error: "campaign design not found" };
   const brand = await brandForAddress(campaign.fromEmail);
   const variables = [...new Set([...extractVariables(campaign.subject), ...extractVariables(designHtml)])];
@@ -410,10 +420,13 @@ export async function launchCampaign(formData: FormData) {
   const scheduledForRaw = String(formData.get("scheduledFor") ?? "");
   const sendNow = formData.get("sendNow") === "on";
 
-  const campaign = await db.campaign.findUnique({ where: { id }, include: { segment: true } });
+  const campaign = await db.campaign.findUnique({ where: { id }, include: { segment: true, template: { select: { html: true } } } });
   if (!campaign) throw new Error("Campaign not found");
   if (campaign.status !== CampaignStatus.DRAFT && campaign.status !== CampaignStatus.SCHEDULED) {
     throw new Error(`Campaign cannot be launched from status ${campaign.status}`);
+  }
+  if (!hasIntelligenceApproval(campaign, campaign.customHtml ?? campaign.template?.html, campaign.segment?.rules)) {
+    throw new Error("An admin must approve the current Studio campaign before launch.");
   }
   // SES rejects every email from an unverified domain — stop before sending any.
   if (!senderBrand(await listBrands(), campaign.fromEmail)) {
@@ -443,7 +456,15 @@ export async function launchCampaign(formData: FormData) {
     data = { status: CampaignStatus.SCHEDULED, scheduledAt: parsed };
   }
 
-  await db.campaign.update({ where: { id }, data });
+  if (campaign.intelligenceProjectId) {
+    const changed = await db.campaign.updateMany({
+      where: { id, status: campaign.status, updatedAt: campaign.updatedAt },
+      data: data as Prisma.CampaignUpdateManyMutationInput,
+    });
+    if (!changed.count) throw new Error("Campaign changed. Review the current draft first.");
+  } else {
+    await db.campaign.update({ where: { id }, data });
+  }
   await db.auditLog.create({
     data: {
       userId: user.id,
@@ -538,6 +559,8 @@ export async function duplicateCampaign(id: string): Promise<{ ok: true; id: str
       // A launched campaign whose design was a template keeps it in
       // templateId; one that was pasted HTML keeps it in customHtml.
       customHtml: src.customHtml,
+      intelligenceProjectId: src.intelligenceProjectId,
+      intelligencePlainText: src.intelligencePlainText,
       segmentId: src.segmentId,
       listId: src.listId,
       listIds: src.listIds,

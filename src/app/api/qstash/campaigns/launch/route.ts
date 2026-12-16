@@ -51,5 +51,8 @@ export async function POST(req: Request) {
     }
   }
 
+  const { recoverOptimizations } = await import("@/server/mail-intelligence/optimize");
+  await recoverOptimizations().catch((error) => logger.warn({ message: error?.message }, "mail_intelligence.recovery.failed"));
+
   return NextResponse.json({ ok: true, processed: results.length, results });
 }

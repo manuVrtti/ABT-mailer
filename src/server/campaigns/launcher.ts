@@ -1,4 +1,5 @@
 import { CampaignStatus, EmailCategory, EmailJobStatus, EmailType, Prisma } from "@prisma/client";
+import { hasIntelligenceApproval } from "@/server/mail-intelligence/approval";
 import { db } from "@/lib/db";
 import { stripPlainTextMarker } from "@/lib/plain-text-email";
 import { logger } from "@/lib/logger";
@@ -103,6 +104,16 @@ export async function launchCampaignFanout(
   if (!campaign) throw new Error("Campaign not found");
   const designHtml = campaign.customHtml ?? campaign.template?.html;
   if (!designHtml) throw new Error("Design required");
+  if (!opts.afterContactId && !campaign.startedAt && !hasIntelligenceApproval(campaign, designHtml, campaign.segment?.rules)) {
+    const changed = await db.campaign.updateMany({
+      where: { id: campaignId, status: campaign.status, updatedAt: campaign.updatedAt },
+      data: { status: CampaignStatus.DRAFT, scheduledAt: null },
+    });
+    if (changed.count) await db.auditLog.create({ data: { action: "mail_intelligence.campaign.blocked",
+      resource: `campaign:${campaignId}`, result: "failure",
+      metadata: { reason: "approval_missing_or_stale" } } });
+    throw new Error("Studio campaign approval is missing or stale.");
+  }
   const listIds = campaignListIds(campaign);
   if (!campaign.segment && listIds.length === 0) throw new Error("Segment or list required");
   if (campaign.status === CampaignStatus.CANCELLED) return { enqueued: 0, skipped: 0, done: true };
@@ -177,7 +188,7 @@ export async function launchCampaignFanout(
 }
 
 async function processBatch(
-  campaign: { id: string; slug: string; subject: string; templateId: string | null; fromEmail: string; fromName: string; replyTo: string | null },
+  campaign: { id: string; slug: string; subject: string; intelligenceProjectId?: string | null; templateId: string | null; fromEmail: string; fromName: string; replyTo: string | null },
   batch: {
     id: string;
     email: string;
@@ -216,7 +227,9 @@ async function processBatch(
     };
     let subject: string;
     try {
-      subject = renderTemplate(campaign.subject, variables);
+      subject = campaign.intelligenceProjectId
+        ? renderTemplate(campaign.subject, variables, { escape: false }).replace(/[\r\n\u0000]/g, " ")
+        : renderTemplate(campaign.subject, variables);
     } catch (err) {
       logger.warn({ err, campaignId: campaign.id, email: contact.email }, "campaign.render.failed");
       skipped++;

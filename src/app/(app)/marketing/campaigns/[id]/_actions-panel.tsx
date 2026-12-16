@@ -39,10 +39,14 @@ export function ActionsPanel({
   audienceSize,
   audienceTypes,
   klymbLists = [],
+  studio = false,
+  productionApproved = true,
 }: {
   id: string;
   status: CampaignStatus;
   audienceSize: number | null;
+  studio?: boolean;
+  productionApproved?: boolean;
   audienceTypes?: TypeCounts | null;
   klymbLists?: { id: string; name: string; syncedAt: string | null; syncError: string | null }[];
 }) {
@@ -136,6 +140,7 @@ export function ActionsPanel({
         </Button>
       </Card>
 
+      {!studio && (
       <Card>
         <div className="text-sm font-medium">Five-inbox placement test</div>
         <p className="mb-3 mt-1 text-xs text-muted-foreground">
@@ -167,8 +172,9 @@ export function ActionsPanel({
         </div>
         {testResult && <div className="mt-2 text-xs text-muted-foreground">{testResult}</div>}
       </Card>
+      )}
 
-      {isDraftOrScheduled && (
+      {isDraftOrScheduled && productionApproved && (
         <Card>
           <div className="mb-2 text-sm font-medium">Send or schedule</div>
           <form action={launchCampaign} className="space-y-3">

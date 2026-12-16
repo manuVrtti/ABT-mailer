@@ -44,13 +44,13 @@ const ALIASES: Record<string, string> = {
 };
 
 function resolveVar(vars: Record<string, string | number | null | undefined>, name: string) {
-  if (name in vars) return vars[name];
+  if (Object.hasOwn(vars, name)) return vars[name];
   const key = name.replace(/^(contact|params|attributes)\./i, "");
-  if (key in vars) return vars[key];
+  if (Object.hasOwn(vars, key)) return vars[key];
   const lower = key.toLowerCase();
-  if (lower in vars) return vars[lower];
+  if (Object.hasOwn(vars, lower)) return vars[lower];
   const alias = ALIASES[lower.replace(/_/g, "")];
-  return alias ? vars[alias] : undefined;
+  return typeof alias === "string" && Object.hasOwn(vars, alias) ? vars[alias] : undefined;
 }
 
 const HTML_ESCAPE: Record<string, string> = {
@@ -66,6 +66,8 @@ function escapeHtml(s: string): string {
 
 export interface RenderOptions {
   strict?: boolean;
+  /** Set false only for text/plain and plain headers. */
+  escape?: boolean;
   /** If true, output is treated as HTML and scrubbed of executable content. */
   sanitize?: boolean;
 }
@@ -85,7 +87,7 @@ export function renderTemplate(
       if (strict) throw new MissingVariableError(name);
       return `{{${name}}}`; // leave the token untouched — safer than an empty gap
     }
-    return bang === "!" ? value : escapeHtml(value);
+    return bang === "!" || options.escape === false ? value : escapeHtml(value);
   });
 
   if (!sanitize) return out;

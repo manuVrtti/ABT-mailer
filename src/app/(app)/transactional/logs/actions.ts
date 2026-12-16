@@ -2,6 +2,7 @@
 
 import { revalidatePath } from "next/cache";
 import { EmailJobStatus, Prisma, Role } from "@prisma/client";
+import { INBOX_CHECK_EVENT } from "@/server/mail-intelligence/seeds";
 import { db } from "@/lib/db";
 import { requireRole } from "@/lib/auth/session";
 import { renderCampaignHtml } from "@/server/campaigns/launcher";
@@ -30,6 +31,7 @@ export async function resendLogEmail(jobId: string): Promise<LogActionResult> {
     },
   });
   if (!job || !canSendAs(await currentScope(), job.fromEmail)) return { ok: false, error: "Email not found." };
+  if (job.eventType === INBOX_CHECK_EVENT) return { ok: false, error: "Start a new allowlisted placement test in Mail Intelligence." };
   if (job.subject === WIPED_SUBJECT) {
     return {
       ok: false,
