@@ -36,5 +36,25 @@ jobs:
       - name: Install Vercel CLI
         run: npm install --global vercel@latest
 
+      - name: Stage and verify Mail Intelligence
+        if: github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/feature/mail-intelligence'
+        env:
+          VERCEL_TOKEN: ${{ secrets.VERCEL_TOKEN }}
+        run: |
+          set -euo pipefail
+          deployment=$(vercel deploy --prod --skip-domain --yes --token "$VERCEL_TOKEN" --build-env MAIL_INTELLIGENCE_RELEASE_MIGRATE=1)
+          [[ "$deployment" =~ ^https://[a-zA-Z0-9.-]+\.vercel\.app$ ]]
+          logs=$(mktemp)
+          vercel inspect "$deployment" --logs --token "$VERCEL_TOKEN" > "$logs" 2>&1
+          grep -F 'Mail Intelligence production schema ready.' "$logs"
+          grep -F 'Mail Intelligence setup:' "$logs"
+          vercel curl "$deployment/api/health" --token "$VERCEL_TOKEN" -- --fail --silent --show-error | jq -e '.ok == true'
+          vercel curl "$deployment/api/qstash/mail-intelligence" --token "$VERCEL_TOKEN" -- --silent --show-error -X POST --data '{}' | jq -e '.error == "invalid_signature"'
+          printf 'Verified staged deployment %s\n' "$deployment"
+          vercel promote "$deployment" --yes --token "$VERCEL_TOKEN"
+          curl --fail --silent --show-error --retry 5 https://klymb-mailer.vercel.app/api/health | jq -e '.ok == true'
+          curl --silent --show-error -X POST --data '{}' https://klymb-mailer.vercel.app/api/qstash/mail-intelligence | jq -e '.error == "invalid_signature"'
+
       - name: Deploy to production
+        if: "!(github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/feature/mail-intelligence')"
         run: vercel deploy --prod --yes --token "${{ secrets.VERCEL_TOKEN }}"
